@@ -13,7 +13,7 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_sync::waitqueue::MultiWakerRegistration;
 use embedded_io::ErrorType;
-use futures_intrusive::sync::LocalSemaphore;
+use futures_intrusive::sync::{LocalSemaphore, LocalSemaphoreReleaser};
 
 use crate::cmd::{Cmd, CmdReturnBuf};
 use crate::event::{CommandComplete, CommandCompleteWithStatus, CommandStatus, EventKind};
@@ -269,12 +269,14 @@ where
         let mut retval: C::ReturnBuf = C::ReturnBuf::new();
 
         //info!("Executing command with opcode {}", C::OPCODE);
-        let (slot, idx) = self.slots.acquire(C::OPCODE, retval.as_mut()).await;
+        let (mut permit, slot, idx) = self.slots.acquire(C::OPCODE, retval.as_mut()).await;
         let _d = OnDrop::new(|| {
             self.slots.release_slot(idx);
         });
 
         self.transport.write(cmd).await.map_err(cmd::Error::Io)?;
+        // The command is out: its Command Complete/Status gives the permit back.
+        permit.disarm();
 
         let result = slot.wait().await;
         let return_param_bytes = RemainingBytes::from_hci_bytes_complete(&retval.as_ref()[..result.len]).unwrap();
@@ -297,12 +299,14 @@ where
     T::Error: for<'a> From<ReadHciError<Infallible>>,
 {
     async fn exec(&self, cmd: &C) -> Result<(), cmd::Error<Self::Error>> {
-        let (slot, idx) = self.slots.acquire(C::OPCODE, &mut []).await;
+        let (mut permit, slot, idx) = self.slots.acquire(C::OPCODE, &mut []).await;
         let _d = OnDrop::new(|| {
             self.slots.release_slot(idx);
         });
 
         self.transport.write(cmd).await.map_err(cmd::Error::Io)?;
+        // The command is out: its Command Complete/Status gives the permit back.
+        permit.disarm();
 
         let result = slot.wait().await;
         result.status.to_result()?;
@@ -386,18 +390,32 @@ impl<const SLOTS: usize> ControllerState<SLOTS> {
         self.waiters.borrow_mut().wake();
     }
 
-    async fn acquire(&self, op: cmd::Opcode, event: *mut [u8]) -> (&Signal<NoopRawMutex, CommandResponse>, usize) {
+    /// Takes a command permit and a slot.
+    ///
+    /// The permit stays armed: dropping it gives it back. The caller disarms it once the command
+    /// is written, because only then does a Command Complete/Status return it. A command future
+    /// that is dropped before that (while it waits for a slot, or while it writes) would otherwise
+    /// leak the permit, and with one permit no command would ever run again.
+    async fn acquire(
+        &self,
+        op: cmd::Opcode,
+        event: *mut [u8],
+    ) -> (
+        LocalSemaphoreReleaser<'_>,
+        &Signal<NoopRawMutex, CommandResponse>,
+        usize,
+    ) {
         let to_acquire = if op == Reset::OPCODE { self.permits.permits() } else { 1 };
-        let mut permit = self.permits.acquire(to_acquire).await;
-        permit.disarm();
-        poll_fn(|cx| match self.acquire_slot(op, event) {
+        let permit = self.permits.acquire(to_acquire).await;
+        let (signal, idx) = poll_fn(|cx| match self.acquire_slot(op, event) {
             Some(ret) => Poll::Ready(ret),
             None => {
                 self.waiters.borrow_mut().register(cx.waker());
                 Poll::Pending
             }
         })
-        .await
+        .await;
+        (permit, signal, idx)
     }
 
     fn acquire_slot(
@@ -525,17 +543,19 @@ mod tests {
 
         use futures_test::task::new_count_waker;
 
-        use crate::cmd::le::{LeSetAdvEnable, LeSetScanEnable};
         use crate::cmd::Cmd;
+        use crate::cmd::le::{LeSetAdvEnable, LeSetScanEnable};
 
         let state: ControllerState<1> = ControllerState::new();
         let (waker, count) = new_count_waker();
         let mut cx = Context::from_waker(&waker);
 
-        let Poll::Ready((_, idx)) = pin!(state.acquire(LeSetScanEnable::OPCODE, &mut [])).poll(&mut cx) else {
+        let Poll::Ready((mut permit, _, idx)) = pin!(state.acquire(LeSetScanEnable::OPCODE, &mut [])).poll(&mut cx)
+        else {
             panic!("the first command did not get the slot");
         };
-        // A permit for the second command, so that it waits for the slot only.
+        // The first command is out; a permit for the second, so that it waits for the slot only.
+        permit.disarm();
         state.permits.release(1);
 
         let mut second = pin!(state.acquire(LeSetAdvEnable::OPCODE, &mut []));
@@ -544,5 +564,42 @@ mod tests {
         state.release_slot(idx);
         assert_eq!(count.get(), 1);
         assert!(second.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn dropped_command_returns_its_permit() {
+        use core::pin::pin;
+        use core::task::Context;
+
+        use futures_test::task::noop_context;
+
+        use crate::cmd::Cmd;
+        use crate::cmd::le::LeSetScanEnable;
+
+        let state: ControllerState<1> = ControllerState::new();
+        let mut cx: Context<'_> = noop_context();
+
+        // A command that is written disarms its permit: the Command Complete returns it.
+        let Poll::Ready((mut first, _, idx)) = pin!(state.acquire(LeSetScanEnable::OPCODE, &mut [])).poll(&mut cx)
+        else {
+            panic!("the first command did not get the slot");
+        };
+        first.disarm();
+        assert_eq!(state.permits.permits(), 0);
+        state.permits.release(1);
+
+        // A second command with the same opcode takes the permit and waits for the slot. Dropping
+        // it there must give the permit back.
+        {
+            let mut second = pin!(state.acquire(LeSetScanEnable::OPCODE, &mut []));
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(state.permits.permits(), 0);
+        }
+        assert_eq!(state.permits.permits(), 1);
+
+        // A command dropped after it got its slot but before it was written also gives it back.
+        state.release_slot(idx);
+        drop(pin!(state.acquire(LeSetScanEnable::OPCODE, &mut [])).poll(&mut cx));
+        assert_eq!(state.permits.permits(), 1);
     }
 }
